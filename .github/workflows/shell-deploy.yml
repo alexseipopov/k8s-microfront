@@ -1,0 +1,119 @@
+name: Deploy Shell (Aggregator)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'package*.json'
+      - 'webpack.config.js'
+      - 'Dockerfile'
+      - 'nginx.conf'
+      - '.github/workflows/shell-deploy.yml'
+
+env:
+  IMAGE_NAME: admin-shell
+  KUBECONFIG_SECRET: KUBE_CONFIG
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        
+    - name: Install dependencies
+      run: npm ci
+      
+    - name: Run tests
+      run: npm run test --if-present
+      
+    - name: Type check
+      run: npm run type-check --if-present
+      
+    - name: Build application
+      run: npm run build
+      
+    - name: Yandex Container Registry Login
+      uses: yc-actions/yc-cr-login@v0.1-alpha
+      with:
+        yc-sa-json-credentials: ${{ secrets.YC_KEY }}
+        
+    - name: Build and Push Docker image
+      run: |
+        IMAGE_TAG="${{ github.sha }}"
+        if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+          IMAGE_TAG="latest"
+        fi
+        docker build -t ${{ secrets.CR_REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG} .
+        docker push ${{ secrets.CR_REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG}
+        
+        # Также пушим с sha для отслеживания версий
+        docker tag ${{ secrets.CR_REGISTRY }}/${{ env.IMAGE_NAME }}:${IMAGE_TAG} ${{ secrets.CR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+        docker push ${{ secrets.CR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+        
+    - name: Set up Kubectl
+      uses: azure/setup-kubectl@v3
+      with:
+        version: 'latest'
+        
+    - name: Set up Helm
+      uses: azure/setup-helm@v3
+      with:
+        version: '3.12.0'
+        
+    - name: Configure Kubernetes
+      run: |
+        echo "${{ secrets[env.KUBECONFIG_SECRET] }}" | base64 -d > kubeconfig
+        export KUBECONFIG=kubeconfig
+        kubectl version --client
+        
+    - name: Deploy to Stage
+      if: github.ref == 'refs/heads/main'
+      run: |
+        export KUBECONFIG=kubeconfig
+        helm upgrade --install shell-stage ./charts/microfrontend \
+          --namespace microfrontends-stage \
+          --create-namespace \
+          --values ./charts/microfrontend/values-stage.yaml \
+          --set image.repository=${{ secrets.CR_REGISTRY }}/${{ env.IMAGE_NAME }} \
+          --set image.tag=${{ github.sha }} \
+          --set app.type=shell \
+          --set app.name=admin-shell \
+          --wait --timeout=10m
+          
+    - name: Run smoke tests
+      run: |
+        curl -f https://adm.x.space-21.ru/health || exit 1
+        
+    - name: Deploy to Production
+      if: github.ref == 'refs/heads/main'
+      run: |
+        export KUBECONFIG=kubeconfig
+        helm upgrade --install shell-prod ./charts/microfrontend \
+          --namespace microfrontends-prod \
+          --create-namespace \
+          --values ./charts/microfrontend/values-prod.yaml \
+          --set image.repository=${{ secrets.CR_REGISTRY }}/${{ env.IMAGE_NAME }} \
+          --set image.tag=${{ github.sha }} \
+          --set app.type=shell \
+          --set app.name=admin-shell \
+          --wait --timeout=10m
+          
+    - name: Production smoke tests
+      run: |
+        curl -f https://adm.space-21.ru/health || exit 1
+        
+    - name: Cleanup
+      if: always()
+      run: |
+        rm -f kubeconfig
